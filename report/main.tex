@@ -1,0 +1,461 @@
+% ACM SIG Proceedings Template (sigconf)
+% Compatible with Overleaf's official ACM SIG Proceedings Template
+\documentclass[sigconf,nonacm,balance=false]{acmart}
+
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{multirow}
+\usepackage{placeins}
+
+% Clean course-project metadata (remove nonacm above if ACM copyright strip is required)
+\settopmatter{printacmref=false}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\pagestyle{plain}
+\emergencystretch=1.8em
+\renewcommand{\dbltopfraction}{0.90}
+\renewcommand{\topfraction}{0.90}
+\renewcommand{\bottomfraction}{0.55}
+\renewcommand{\textfraction}{0.08}
+\setcounter{topnumber}{3}
+\setcounter{totalnumber}{4}
+\setcounter{dbltopnumber}{3}
+\setlength{\floatsep}{6pt plus 2pt minus 2pt}
+\setlength{\textfloatsep}{7pt plus 2pt minus 2pt}
+\setlength{\dblfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\dbltextfloatsep}{10pt plus 2pt minus 2pt}
+
+\begin{document}
+
+\title{Eliminating Host-Side Bottlenecks in GPU Dynamic Sparse Graphs: Profiling and Pure Data-Structure Optimization of Hornet}
+
+\author{Satyam Venkata Rahul}
+\affiliation{%
+  \institution{High Performance Computing Course Project}
+  \country{}
+}
+\email{venkatarahul.s24@iiits.in}
+
+\author{M. Mahanth Naik}
+\affiliation{%
+  \institution{High Performance Computing Course Project}
+  \country{}
+}
+\email{mahanth.m24@iiits.in}
+
+\author{Syed Shams Alam Bukhari}
+\affiliation{%
+  \institution{High Performance Computing Course Project}
+  \country{}
+}
+\email{syedshams.a24@iiits.in}
+
+\renewcommand{\shortauthors}{Rahul, Naik, and Bukhari}
+
+% ==============================================================================
+% 0. ABSTRACT (One short paragraph, 6-8 sentences, strict required order)
+% ==============================================================================
+\begin{abstract}
+Dynamic sparse graphs in social networks, web crawls, and scientific workloads undergo continuous edge mutations that make rebuilding static Compressed Sparse Row (CSR) arrays prohibitively slow, while GPU dynamic engines like Hornet still suffer from host-serial block allocation, synchronous driver stalls, and linear adjacency scans.
+We aim to substantially improve initialization speed, dynamic batch update throughput, and memory efficiency strictly through internal data-structure optimizations without modifying any graph algorithm kernels.
+Our design uses a hybrid CUDA and OpenMP parallel model combining multi-threaded CSR initialization, stream-ordered GPU memory pooling, device-resident BitTree allocation and warp-aggregated reclamation, GPU Merge Path sorted adjacency maintenance, and a fused shared-memory small-batch fast path.
+We evaluate both baseline and optimized binaries on an NVIDIA RTX 4060 Laptop GPU (\texttt{sm\_89}, 8\,GB VRAM) and 16-thread AMD Ryzen 7 7840HS CPU using CUDA 13.3, GCC 12.4, CUB/Thrust, and Nsight Systems across five SuiteSparse graphs up to 182.1M edges.
+Our optimized structure delivers $3.10\times$--$17.16\times$ faster CSR initialization, $3.05\times$--$10.67\times$ faster $10^6$-edge insertions (peaking at 880.2M updates/s at $10^7$), $2.13\times$--$7.36\times$ faster $10^6$-edge deletions (up to 1.03B effective updates/s on \texttt{dblp-2010}), and zero host-serial allocation or device-to-host metadata transfer (14.46\,MB reduced to 0.00\,MB on \texttt{in-2004}) up to $10^6$ edges.
+With algorithm kernels untouched, Dynamic Triangle Counting speeds up $1.72\times$--$5.78\times$ with restored exactness, Dynamic Maximal K-Truss speeds up up to $2.36\times$, and BFS preserves $0.94\times$--$0.99\times$ parity with static CSR.
+The complete CUDA/C++17 codebase, SuiteSparse benchmark scripts, raw logs, and plotting pipeline are openly organized for full reproducibility.
+\end{abstract}
+
+\keywords{Dynamic Sparse Graphs, GPU Data Structures, Hornet, CUDA, OpenMP, Parallel Memory Allocation, Sorted Adjacency Lists}
+
+\maketitle
+
+% ==============================================================================
+% 1. INTRODUCTION (500 - 1000 words)
+% ==============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Sparse graph analytics underpins modern computational workloads spanning social network analysis, web graph indexing, biological interaction modeling, fraud detection, and iterative sparse linear algebra.
+For static graphs whose topology never changes after ingestion, the Compressed Sparse Row (CSR) representation has long served as the gold standard on Graphics Processing Units (GPUs).
+CSR stores all neighbor lists contiguously inside a single edge array indexed by a compact vertex offset array, yielding near-minimal memory footprint (roughly 4 bytes per directed edge for 32-bit vertex identifiers), predictable memory coalescing, and high bandwidth utilization during traversals such as Breadth-First Search (BFS) and Sparse Matrix-Vector Multiplication (SpMV).
+However, real-world graphs are rarely static.
+Social interactions, financial transactions, hyperlink crawls, and iterative peeling algorithms such as Maximal K-Truss continuously insert and delete edges at high velocity.
+Applying CSR to a dynamic graph requires either global array reconstruction after every batch of updates---an $O(|V| + |E|)$ memory allocation and copy operation that destroys throughput---or auxiliary patch structures that degrade traversal locality and complicate algorithm design.
+
+To bridge this gap between static traversal efficiency and high-throughput mutability, Busato et al.~\cite{busato2018hornet} introduced Hornet, an influential two-tier dynamic sparse graph data structure for GPUs.
+Hornet decouples the user-facing algorithm interface (Tier~1) from physical GPU memory management (Tier~2).
+At Tier~1, algorithms interact exclusively with two flat device arrays---a vertex degree array and an adjacency pointer array---so traversal kernels read contiguous neighbor slices almost identically to static CSR.
+At Tier~2, adjacency lists are rounded up to power-of-two block sizes and packed into fixed-capacity GPU slabs called \texttt{BlockArray}s.
+Free blocks within each slab are tracked via a 64-ary hierarchical bitwise-OR tree (\texttt{BitTree}), while slabs within each power-of-two size class are indexed by a host-side B+Tree keyed on free block counts.
+This architecture avoids full graph rebuilds and enables in-place batch insertions and deletions across graphs with hundreds of millions of edges.
+
+Despite Hornet's elegant design, a detailed profiling audit of a paper-faithful 2018 Hornet implementation on modern GPU hardware reveals that its update throughput is no longer bounded by GPU compute or device memory bandwidth.
+Instead, execution stalls heavily on host-device coordination and legacy structural choices that become acute on consumer-class 8\,GB GPUs with high compute-to-PCIe ratios.
+Specifically, our initial Nsight Systems (\texttt{nsys}) and phase-level NVTX instrumentation uncovered four severe data-structure bottlenecks in the faithful baseline.
+First, per-vertex block allocation and reclamation execute serially on the host CPU inside the B+Tree and \texttt{BitTree} manager, forcing device-to-host metadata transfers, host pointer updates, and host-to-device copy-back on every batch.
+At batch size $B = 10^6$, these host-serial phases alone consume 34.7\% to 78.7\% of total insertion runtime across our five benchmark graphs, imposing a strict Amdahl's Law ceiling on end-to-end throughput.
+Second, initial graph loading from CSR executes inside a single-threaded host loop backed by zero-initialized staging vectors and synchronous \texttt{cudaMalloc}/\texttt{cudaFree} calls, causing up to 503.7\,ms initialization latency and multi-hundred-millisecond CUDA driver stalls during slab deallocation.
+Third, Hornet's baseline appends newly inserted edges directly to the tail of existing adjacency blocks without preserving sorted order.
+Consequently, cross-duplicate checks during insertion and edge matching during deletion perform linear $O(\text{deg})$ scans over unsorted neighbor arrays, which bottleneck high-degree hub vertices in scale-free graphs such as \texttt{kron\_g500-logn21} and cause subtle accuracy discrepancies in downstream binary-search triangle intersection kernels.
+Fourth, very small batches ($B \le 256$) pay a fixed multi-kernel launch overhead across separate CUB device-wide primitives, imposing a 0.39--0.70\,ms latency floor.
+
+A critical methodological question in dynamic graph engineering is whether dramatic end-to-end speedups can be achieved strictly inside the data structure without rewriting downstream graph algorithms.
+In this work, we enforce a pure data-structure-only experimental design: both our faithful baseline binary and our optimized binary link against the exact same unmodified algorithm headers for BFS, SpMV, Dynamic Triangle Counting, and Dynamic Maximal K-Truss.
+Every measured gain in initialization, dynamic batch updates, memory efficiency, and dynamic analytics stems exclusively from re-engineering Hornet's internal memory management, parallel initialization, device-side block allocation, sorted adjacency maintenance, and small-batch preprocessing.
+
+% ==============================================================================
+% 2. OBJECTIVE OF THE WORK (100 - 200 words)
+% ==============================================================================
+\section{Objective of the Work}
+\label{sec:objective}
+
+The primary objective of this project is to reproduce the 2018 Hornet dynamic GPU graph data structure faithfully, systematically diagnose its end-to-end performance bottlenecks through hardware-level profiling, and engineer targeted data-structure optimizations that maximize update throughput and initialization speed without altering any graph algorithm kernels.
+Specifically, our work targets five measurable goals:
+\begin{enumerate}
+    \item Build a verified, paper-faithful baseline implementation of Hornet's two-tier architecture, \texttt{BitTree}, \texttt{BlockArray}, and B+Tree memory manager capable of processing graphs up to 182 million edges within an 8\,GB GPU memory budget.
+    \item Eliminate host-serial CPU block allocation, reclamation, and PCIe metadata ping-pong during dynamic batch updates by relocating slab allocation metadata onto the GPU.
+    \item Accelerate CSR-to-Hornet graph initialization and reduce CUDA driver allocation overhead via multi-threaded OpenMP host preparation and stream-ordered GPU memory pooling.
+    \item Maintain sorted adjacency lists in place during dynamic updates to replace $O(\text{deg})$ linear scans with $O(\log \text{deg})$ lookups while automatically preserving exactness in binary-search analytics.
+    \item Reduce small-batch latency overhead while maintaining static CSR traversal parity on BFS and SpMV.
+\end{enumerate}
+
+% ==============================================================================
+% 3. MAJOR CONTRIBUTIONS (500 - 1000 words total across 3.1 and 3.2)
+% ==============================================================================
+\section{Major Contributions}
+\label{sec:contributions}
+
+\subsection{Major Contributions from Studied Literature}
+\label{sec:lit_contrib}
+
+Our design builds directly upon foundational literature in streaming graphs, GPU memory management, and parallel load balancing.
+Ediger et al.~\cite{ediger2012stinger} pioneered STINGER, an extensible streaming graph representation for shared-memory multicore and Cray XMT systems that stores adjacency lists in linked edge blocks, demonstrating that block-granular updates support concurrent insertions, deletions, and streaming analytics without global reconstruction.
+Adapting these principles to GPUs, Green and Bader~\cite{green2016custinger} introduced cuSTINGER, decoupling algorithm development from GPU memory layout through per-vertex allocated adjacency blocks, though static block over-provisioning and pointer chasing incurred substantial memory overhead under skewed degree distributions.
+
+Busato et al.~\cite{busato2018hornet} addressed cuSTINGER's memory inefficiencies with Hornet, introducing three key architectural contributions: (i) a flat two-tier interface exposing CSR-like device degree and pointer arrays to traversal kernels; (ii) power-of-two \texttt{BlockArray} slabs grouped by size class to bound internal fragmentation near 25\%--30\%; and (iii) a vectorized 64-ary OR \texttt{BitTree} coupled with host B+Trees to locate free blocks in $O(\log_{64} N)$ operations without expensive memory reallocation.
+In parallel, Winter et al.~\cite{winter2018faimgraph} presented faimGraph, demonstrating autonomous GPU-side memory page management for fully dynamic graphs under tight VRAM constraints and proving that eliminating host-side allocation coordination is vital for sustained GPU update rates.
+
+Two algorithmic primitives from the literature also proved essential to our GPU update pipeline.
+First, Busato and Bombieri~\cite{busato2018loadbalancing} formalized block-cooperative shared-memory binary-search load balancing (\texttt{binarySearchLB}), which partitions irregular vertex-degree workloads evenly across GPU thread blocks and prevents warp divergence on scale-free graphs.
+Second, Green, McColl, and Bader~\cite{green2012mergepath} introduced GPU Merge Path, enabling balanced parallel merging of two sorted arrays along diagonal partitions; we adapt Merge Path across warp, block, and tiled tiers to maintain sorted adjacency lists in place during batch insertions.
+Finally, Davis and Hu~\cite{davis2011suitesparse} established the SuiteSparse Matrix Collection, providing the standardized real-world and synthetic sparse graph benchmarks used across the dynamic graph literature.
+
+\subsection{Details of Experiments}
+\label{sec:exp_details}
+
+All experiments were executed on a single-node workstation running Ubuntu Linux with an AMD Ryzen 7 7840HS CPU (8 physical cores, 16 hardware threads, 16\,MiB L3 cache) and an NVIDIA GeForce RTX 4060 Laptop GPU (Ada Lovelace architecture, compute capability \texttt{sm\_89}, 8,188\,MiB GDDR6 VRAM, driver 616.64).
+Both the faithful baseline executable (\texttt{baseline\_benchmark}) and the optimized executable (\texttt{improved\_benchmark}) were compiled with CUDA Toolkit 13.3 (\texttt{nvcc -O3 --expt-relaxed-constexpr}), GCC 12.4.0 (\texttt{-O3 -std=c++17}), CUB/Thrust, NVTX3, and OpenMP (\texttt{-fopenmp} for the optimized host initialization path) via CMake 3.28.3.
+Strict experimental isolation is guaranteed at compile time: both targets compile the identical \texttt{src/algorithms/} harness and analytics headers (BFS, SpMV, Dynamic Triangle Counting, and Dynamic Maximal K-Truss), switching only the data-structure namespace macro between \texttt{baseline} and \texttt{improved}.
+
+We evaluate five diverse SuiteSparse graphs~\cite{davis2011suitesparse} spanning three orders of magnitude in edge count and distinct degree distributions (Table~\ref{tab:datasets}): \texttt{dblp-2010} (sparse co-authorship network), \texttt{in-2004} (web crawl), \texttt{soc-LiveJournal1} (social network), \texttt{cage15} (high-regularity DNA electrophoresis matrix), and \texttt{kron\_g500-logn21} (heavily skewed Graph500 RMAT synthetic graph with 182.1M directed edges and average degree 86.8).
+
+\begin{table}[t]
+\centering
+\caption{SuiteSparse benchmark graphs evaluated on RTX 4060 (8\,GB VRAM), showing vertex count ($|V|$), directed edge count ($|E|$), mean degree, and VRAM footprint at default slab capacity ($\text{BA\_EXP}=23$, $2^{23}$ edges/slab).}
+\label{tab:datasets}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Graph} & \textbf{$|V|$} & \textbf{$|E|$} & \textbf{Avg Deg} & \textbf{Base VRAM} & \textbf{Opt VRAM} \\
+\midrule
+\texttt{dblp-2010}        & 326,186   & 1,615,400   & 5.0  & 294.0\,MB   & 166.0\,MB \\
+\texttt{in-2004}          & 1,382,908 & 16,917,053  & 12.2 & 466.0\,MB   & 244.0\,MB \\
+\texttt{soc-LiveJournal1} & 4,847,571 & 68,993,773  & 14.2 & 826.0\,MB   & 604.0\,MB \\
+\texttt{cage15}           & 5,154,859 & 99,199,551  & 19.2 & 700.0\,MB   & 478.0\,MB \\
+\texttt{kron\_g500-logn21}& 2,097,152 & 182,082,942 & 86.8 & 1,304.0\,MB & 1,082.0\,MB \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Our automated runner (\texttt{run\_paper\_experiments.py}) executes a single-load \texttt{bench\_suite} per graph under live \texttt{nvidia-smi} clock, temperature, and power monitoring.
+For dynamic batch insertions (with and without graph deduplication) and deletions across $B \in \{1, 10, 10^2, 10^3, 10^4, 10^5, 10^6, 10^7\}$, we run 3 warmup iterations followed by 10 timed trials (deterministic RNG seed 42), reporting median latency, interquartile range (IQR), and throughput.
+Structural exactness and adjacency sortedness are verified separately offline (\texttt{verify=1}) so verification never contaminates timing runs.
+On \texttt{dblp-2010}, where $|E| = 1{,}615{,}400 < 10^7$, edge deletion batches automatically clamp to $\min(B, |E|)$, and throughput is computed fairly against true edges deleted.
+For Maximal K-Truss ($k_{\max}=50$), \texttt{kron\_g500-logn21} is skipped identically in both modes to avoid GPU TDR timeouts under the unmodified static-recount kernel.
+Finally, hardware-level profiling is captured via Nsight Systems (\texttt{nsys --trace=cuda,nvtx}) on \texttt{dblp-2010} and \texttt{in-2004} at $B = 10^4$ and $B = 10^6$.
+
+% ==============================================================================
+% 4. PERFORMANCE MEASURING METRICS
+% ==============================================================================
+\section{Performance Measuring Metrics}
+\label{sec:metrics}
+
+Evaluating a dynamic GPU graph data structure requires multi-dimensional metrics that capture throughput scaling, latency stability, host-device coordination overhead, memory efficiency, and downstream algorithmic fidelity.
+We select seven complementary performance metrics:
+
+\paragraph{1. Median Update Throughput (updates/s) and Latency IQR (ms)}
+For batch insertions and deletions of effective size $B_{\text{eff}} = \min(B, |E|)$ (on deletions) or $B$ (on insertions), median throughput is defined as $R_{\text{med}} = B_{\text{eff}} / (T_{\text{med}} \times 10^{-3})$, where $T_{\text{med}}$ is the median wall-clock duration across 10 post-warmup trials.
+Using the median alongside the Interquartile Range (IQR) resists transient OS scheduling or GPU boost-clock jitter far better than arithmetic means, accurately reflecting sustained streaming performance across seven orders of magnitude in batch size.
+
+\paragraph{2. End-to-End Speedup and Phase-Level Latency Attribution}
+Speedup is computed as $S = T_{\text{base}} / T_{\text{opt}}$ for identical graph workloads and RNG seeds.
+Because aggregate speedup alone cannot pinpoint architectural bottlenecks, we instrument seven distinct update subphases (\texttt{preprocess}, \texttt{build\_realloc}, \texttt{host\_alloc}, \texttt{h2d\_copy}, \texttt{adj\_move}, \texttt{append}/\texttt{compact}, and \texttt{host\_free}) via CUDA-event-synchronized NVTX timers, attributing every millisecond to either GPU compute or CPU/PCIe coordination.
+
+\paragraph{3. Amdahl's Law Host-Serial Fraction ($f_{\text{host}}$)}
+From subphase timings, we quantify the serial host allocation/reclamation share $f_{\text{host}} = (T_{\text{host\_alloc}} + T_{\text{host\_free}}) / T_{\text{sub\_total}}$.
+By Amdahl's Law, the theoretical upper bound from accelerating GPU kernels alone is $1 / f_{\text{host}}$, whereas eliminating the host-serial fraction unlocks up to $1 / (1 - f_{\text{host}})$.
+This metric directly validates why GPU-resident memory management was prioritized over further GPU micro-tuning.
+
+\paragraph{4. Hardware API and PCIe Transfer Telemetry (\texttt{nsys})}
+Nsight Systems reports exact CUDA runtime API durations (\texttt{cudaFree}, \texttt{cudaMalloc}, \texttt{cudaMemcpy}), per-kernel GPU execution time (in $\mu\text{s}$), and host-to-device (H2D) and device-to-host (D2H) transfer volumes (in MB).
+These hardware counters independently confirm whether CPU stalls and PCIe metadata ping-pong are truly eliminated rather than merely shifted between software timers.
+
+\paragraph{5. Memory Utilization and Bytes per Edge}
+Following Busato et al.~\cite{busato2018hornet}, we track block-level utilization ($\sum \text{deg}(v) / \sum 2^{\lceil \log_2 \text{deg}(v) \rceil}$), \texttt{BlockArray} slab utilization across $\text{BA\_EXP} \in \{16, 19, 22, 23\}$, total allocated VRAM, and bytes per edge relative to static CSR ($\approx 4.05$--$4.81$ B/edge) and COO (8.00 B/edge).
+This is essential on an 8\,GB GPU where excessive fragmentation causes out-of-memory failures.
+
+\paragraph{6. Static Traversal Parity (MTEPS and Ratio vs.\ Static CSR)}
+For BFS (measured in Millions of Traversed Edges Per Second, MTEPS) and warp-level SpMV, we report the relative runtime ratio against an identical static CSR kernel ($T_{\text{CSR}} / T_{\text{Hornet}}$).
+A ratio near $1.00\times$ verifies that dynamic data-structure optimizations introduce zero traversal penalty.
+
+\paragraph{7. Dynamic Analytics Runtime and Exactness}
+For unchanged Dynamic Triangle Counting ($B = 10^4, 10^5$) and Dynamic Maximal K-Truss ($k_{\max}=50$), we measure end-to-end runtime, peak peeling update rate, total pruned edge count, and incremental triangle deltas ($\Delta\text{Triangles}$) to confirm both real-world speedup and structural correctness.
+
+% ==============================================================================
+% 5. RESULTS / OUTCOMES (50 - 100 words PER METHOD!)
+% ==============================================================================
+\section{Results and Outcomes}
+\label{sec:results}
+
+We present our experimental outcomes organized across the baseline reference and the four major data-structure optimization methods implemented in our optimized engine.
+Tables~\ref{tab:init_results}--\ref{tab:analytics_parity} and Figures~\ref{fig:throughput}--\ref{fig:mem_trv} summarize all measured metrics across the five SuiteSparse graphs.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig1_throughput_scaling.pdf}
+  \caption{Median dynamic batch update throughput scaling across all five SuiteSparse graphs ($B = 1$ to $10^7$), comparing the paper-faithful Baseline (dashed) against the Optimized engine (solid) for (a) deduplicated insertions and (b) effective edge deletions. On \texttt{dblp-2010}, $10^7$-edge deletions clamp to $|E| = 1{,}615{,}400$ and are plotted fairly at $x = 1.62 \times 10^6$.}
+  \label{fig:throughput}
+\end{figure}
+
+\subsection{Paper-Faithful Baseline Reproduction}
+\label{sec:res_baseline}
+
+Our faithful 2018 Hornet baseline implements flat device degree/pointer arrays over power-of-two \texttt{BlockArray} slabs, host-managed 64-ary OR \texttt{BitTree}s, host B+Tree indexing, serial CSR loading, unsorted neighbor appends, and multi-launch CUB preprocessing.
+Across all five graphs within 8\,GB VRAM, it achieves 71.0\%--75.9\% block utilization and $0.94\times$--$1.00\times$ static CSR BFS parity (Table~\ref{tab:analytics_parity}, Figure~\ref{fig:mem_trv}).
+Profiling exposes severe host bottlenecks: serial initialization consumes 71.7\%--79.5\% of startup time, while CPU allocation and free dominate 34.7\%--78.7\% of $10^6$-edge insertions alongside heavy \texttt{cudaFree} stalls (Tables~\ref{tab:init_results},~\ref{tab:host_nsys}).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.96\columnwidth]{figures/fig2_csr_init_speedup.pdf}
+  \caption{CSR-to-Hornet initialization latency and speedup across all five benchmark graphs, showing the shift from serial host preparation and synchronous slab copies to OpenMP parallel staging and stream-ordered CUDA memory pooling.}
+  \label{fig:init}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{CSR-to-Hornet initialization latency, host-loop runtime share, and achieved speedup across all five graphs.}
+\label{tab:init_results}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Graph} & \textbf{Base (ms)} & \textbf{Opt (ms)} & \textbf{Host Loop Share} & \textbf{Speedup} \\
+\midrule
+\texttt{dblp-2010}        & 142.60 & \textbf{8.31}   & 71.7\% $\to$ 48.1\% & \textbf{17.16$\times$} \\
+\texttt{in-2004}          & 245.56 & \textbf{29.48}  & 75.5\% $\to$ 46.0\% & \textbf{8.33$\times$} \\
+\texttt{soc-LiveJournal1} & 501.61 & \textbf{90.66}  & 79.5\% $\to$ 40.8\% & \textbf{5.53$\times$} \\
+\texttt{cage15}           & 317.85 & \textbf{102.59} & 75.1\% $\to$ 39.6\% & \textbf{3.10$\times$} \\
+\texttt{kron\_g500-logn21}& 503.70 & \textbf{152.28} & 72.5\% $\to$ 39.8\% & \textbf{3.31$\times$} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Parallel CSR Initialization and Stream-Ordered Memory Pooling}
+\label{sec:res_init_pool}
+
+To eliminate serial startup loops and synchronous driver stalls, we parallelize CSR loading via a two-pass OpenMP degree histogram that precomputes exact per-bin slab slots across 16 threads for lock-free staging into compact, uninitialized prefix-sized host buffers instead of zero-filled full slabs.
+Device slab allocations use stream-ordered CUDA memory pooling (\texttt{cudaMallocAsync}/\allowbreak\texttt{cudaFreeAsync}, 256\,MiB threshold with OOM trimming).
+This delivers $3.10\times$--$17.16\times$ faster CSR initialization across all graphs (Table~\ref{tab:init_results}, Figure~\ref{fig:init}), while cutting \texttt{cudaFree} time by 95\%, \texttt{cudaMemcpy} by 70\%, and H2D transfer volume by 76\% (Table~\ref{tab:host_nsys}).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.96\columnwidth]{figures/fig3_phase_host_elimination.pdf}
+  \caption{Normalized insert phase breakdown on \texttt{in-2004} ($B \in \{10^4, 10^6, 10^7\}$). Host-serial allocation and free drop to 0.0\% at $10^4$ and $10^6$, with only a 0.8\% (0.72\,ms) one-shot slab-expansion fallback at $10^7$ edges.}
+  \label{fig:phase}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.86\columnwidth]{figures/fig4_amdahl_host_elimination.pdf}
+  \caption{Elimination of host-serial block allocation and reclamation across all five graphs at $B = 10^6$, removing Baseline's 35\%--79\% CPU serial bottleneck and unlocking $3.05\times$--$10.63\times$ subphase speedups.}
+  \label{fig:amdahl}
+\end{figure}
+
+\subsection{GPU-Resident BitTree Allocation and Reclamation}
+\label{sec:res_gpu_alloc}
+
+We relocate 64-ary OR \texttt{BitTree}s, slab free counts, non-full cursors, and sorted pointer tables into GPU VRAM, eliminating host B+Tree lookups and pointer ping-pong.
+Requests group by bin via GPU prefix scans, run a 32-bin deficit check (triggering one-shot host slab expansion only on $10^7$-edge overflow), and claim bits in parallel; post-move reclamation locates slabs in $O(\log \#\text{slabs})$ via warp-aggregated atomics (\texttt{\_\_match\_any\_sync}).
+Host share hits 0.0\% and D2H volume drops 100\% up to $10^6$ edges, giving $3.05\times$--$10.67\times$ faster $10^6$ inserts and 17\%--48\% VRAM savings (Tables~\ref{tab:datasets},~\ref{tab:host_nsys},~\ref{tab:insert_delete}; Figures~\ref{fig:throughput},~\ref{fig:phase},~\ref{fig:amdahl}).
+
+\begin{table}[t]
+\centering
+\caption{Host-serial allocation elimination at $B = 10^6$ (top) and Nsight Systems (\texttt{nsys}) hardware telemetry for \texttt{in-2004} $B = 10^6$ insert (bottom).}
+\label{tab:host_nsys}
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Graph ($B=10^6$)} & \textbf{Base Host (Share)} & \textbf{Opt Host (Share)} & \textbf{Subphase Spd.} \\
+\midrule
+\texttt{dblp-2010}        & 14.35\,ms (78.7\%) & \textbf{0.00\,ms (0.0\%)} & \textbf{10.63$\times$} \\
+\texttt{in-2004}          & 17.97\,ms (73.3\%) & \textbf{0.00\,ms (0.0\%)} & \textbf{7.15$\times$} \\
+\texttt{soc-LiveJournal1} & 25.11\,ms (75.7\%) & \textbf{0.00\,ms (0.0\%)} & \textbf{7.46$\times$} \\
+\texttt{cage15}           & 3.84\,ms (34.7\%)  & \textbf{0.00\,ms (0.0\%)} & \textbf{3.05$\times$} \\
+\texttt{kron\_g500-logn21}& 21.45\,ms (62.0\%) & \textbf{0.00\,ms (0.0\%)} & \textbf{5.09$\times$} \\
+\midrule
+\textbf{\texttt{nsys} Metric (\texttt{in-2004} 1M)} & \textbf{Baseline} & \textbf{Optimized} & \textbf{Change} \\
+\midrule
+\texttt{cudaFree} (+ Async) time  & 148.3\,ms  & \textbf{7.1\,ms}    & \textbf{$-$95\%} \\
+\texttt{cudaMemcpy} (+ Async) time& 92.8\,ms   & \textbf{28.0\,ms}   & \textbf{$-$70\%} \\
+GPU D2H transfer volume           & 14.456\,MB & \textbf{0.000\,MB}  & \textbf{$-$100\%} \\
+GPU H2D transfer volume           & 997.388\,MB& \textbf{238.386\,MB}& \textbf{$-$76\%} \\
+\texttt{check\_cross\_dups} (2x)  & 1,985.7\,$\mu$s & \textbf{513.8\,$\mu$s} & \textbf{3.86$\times$ faster} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Sorted Adjacency Maintenance and Multi-Tier Hub Compaction}
+\label{sec:res_sorted}
+
+Instead of unsorted tail appends, we keep neighbor lists strictly sorted via a three-tier GPU Merge Path---warp merge ($\le 256$), shared-memory block merge ($257$--$4096$), and bounded-scratch tiled merge for hubs and reallocations---with order-preserving multi-block hub compaction on deletion.
+Replacing $O(\text{deg})$ linear scans with $O(\text{batch\_deg}\cdot\log\text{deg})$ binary searches accelerates duplicate checking $3.86\times$ and skewed deletion marking $5.8\times$, driving $2.03\times$--$2.13\times$ faster \texttt{kron\_g500-logn21} deletes, $1.72\times$--$5.78\times$ faster Dynamic Triangle Counting with restored exact deltas, and $2.36\times$ faster \texttt{cage15} K-Truss (Tables~\ref{tab:insert_delete},~\ref{tab:analytics_parity}; Figure~\ref{fig:analytics}).
+
+\begin{figure}[t!]
+  \centering
+  \includegraphics[width=0.83\columnwidth]{figures/fig5_dynamic_analytics.pdf}
+  \caption{End-to-end performance on unchanged graph analytics kernels in \texttt{src/algorithms/}: (a) Dynamic Triangle Counting throughput and speedup at $B = 10^5$, where sorted blocks also restore exact triangle counts; (b) Dynamic Maximal K-Truss ($k_{\max}=50$) peak peeling update rates and total runtime speedups across the four evaluated graphs.}
+  \label{fig:analytics}
+\end{figure}
+
+\begin{figure}[b!]
+  \centering
+  \includegraphics[width=0.83\columnwidth]{figures/fig6_memory_and_traversal.pdf}
+  \caption{(a) BlockArray memory utilization across slab capacities ($\text{BA\_EXP} \in \{16, 19, 22, 23\}$), illustrating the fragmentation trade-off for small vs.\ large graphs; (b) Static traversal parity confirming that optimized Hornet matches static CSR on BFS ($0.94\times$--$0.99\times$) and SpMV ($0.81\times$--$0.99\times$) without regression.}
+  \label{fig:mem_trv}
+\end{figure}
+
+\subsection{Fused Small-Batch Shared-Memory Fast Path}
+\label{sec:res_small_batch}
+
+Because small batches underutilize multi-kernel device-wide CUB pipelines, updates with $B \le 256$ bypass separate sort, unique, run-length-encode, and scan launches using a single \texttt{<<<1, 256>>>} shared-memory kernel executing \texttt{BlockRadixSort} and fused compaction in one pass; profiling identified 256 as the crossover where single-block fusion beats device-wide CUB.
+At $B \in \{1, 100\}$, this delivers $1.61\times$--$2.40\times$ faster insertions and $1.02\times$--$2.06\times$ faster deletions across all graphs (Table~\ref{tab:insert_delete}) while preserving $0.94\times$--$0.99\times$ BFS and $0.81\times$--$0.99\times$ SpMV parity with static CSR (Table~\ref{tab:analytics_parity}, Figure~\ref{fig:mem_trv}).
+
+\begin{table*}[t]
+\centering
+\caption{Dynamic batch insertion (with graph deduplication, plus $10^6$ without deduplication) and effective deletion performance across all five graphs (median latency in ms, median throughput in updates/s, and speedup over Baseline). On \texttt{dblp-2010}, $10^7$-edge deletions clamp to $|E| = 1{,}615{,}400^*$.}
+\label{tab:insert_delete}
+\scriptsize
+\renewcommand{\arraystretch}{0.96}
+\setlength{\tabcolsep}{3.8pt}
+\begin{tabular}{@{}l r ccc ccc@{}}
+\toprule
+\multirow{2}{*}{\textbf{Graph}} & \multirow{2}{*}{\textbf{Batch $B$}} & \multicolumn{3}{c}{\textbf{Dynamic Batch Insert (\texttt{--graph-dedup})}} & \multicolumn{3}{c}{\textbf{Dynamic Batch Delete (Effective $\min(B,|E|)$)}} \\
+\cmidrule(lr){3-5} \cmidrule(lr){6-8}
+ & & \textbf{Baseline} & \textbf{Optimized} & \textbf{Speedup} & \textbf{Baseline} & \textbf{Optimized} & \textbf{Speedup} \\
+\midrule
+\texttt{dblp-2010} & $1$ & 0.55\,ms (1.8K/s) & \textbf{0.31\,ms (3.2K/s)} & \textbf{1.77$\times$} & 0.49\,ms (2.0K/s) & \textbf{0.26\,ms (3.8K/s)} & \textbf{1.87$\times$} \\
+\texttt{dblp-2010} & $10^2$ & 0.64\,ms (156K/s) & \textbf{0.40\,ms (253K/s)} & \textbf{1.62$\times$} & 0.59\,ms (170K/s) & \textbf{0.33\,ms (308K/s)} & \textbf{1.81$\times$} \\
+\texttt{dblp-2010} & $10^4$ & 1.32\,ms (7.6M/s) & \textbf{0.72\,ms (13.8M/s)} & \textbf{1.82$\times$} & 0.88\,ms (11.4M/s) & \textbf{0.76\,ms (13.2M/s)} & \textbf{1.16$\times$} \\
+\texttt{dblp-2010} & $10^5$ & 4.45\,ms (22.5M/s) & \textbf{0.91\,ms (110.3M/s)} & \textbf{4.91$\times$} & 1.47\,ms (67.9M/s) & \textbf{0.90\,ms (111.6M/s)} & \textbf{1.64$\times$} \\
+\texttt{dblp-2010} & $10^6$ & 18.65\,ms (53.6M/s) & \textbf{1.75\,ms (571.9M/s)} & \textbf{10.67$\times$} & 10.22\,ms (97.9M/s) & \textbf{1.39\,ms (720.0M/s)} & \textbf{7.36$\times$} \\
+\texttt{dblp-2010} & $10^7$ / $1.62\text{M}^*$ & 43.59\,ms (229.4M/s) & \textbf{11.36\,ms (880.2M/s)} & \textbf{3.84$\times$} & 13.78\,ms (117.2M/s) & \textbf{1.57\,ms (1.03B/s)} & \textbf{8.79$\times$} \\
+\midrule
+\texttt{in-2004} & $1$ & 0.49\,ms (2.0K/s) & \textbf{0.29\,ms (3.5K/s)} & \textbf{1.70$\times$} & 0.48\,ms (2.1K/s) & \textbf{0.23\,ms (4.3K/s)} & \textbf{2.06$\times$} \\
+\texttt{in-2004} & $10^4$ & 1.11\,ms (9.0M/s) & \textbf{0.62\,ms (16.1M/s)} & \textbf{1.78$\times$} & 1.00\,ms (10.0M/s) & \textbf{0.75\,ms (13.4M/s)} & \textbf{1.34$\times$} \\
+\texttt{in-2004} & $10^6$ & 25.28\,ms (39.6M/s) & \textbf{3.43\,ms (291.2M/s)} & \textbf{7.36$\times$} & 6.68\,ms (149.7M/s) & \textbf{2.43\,ms (411.5M/s)} & \textbf{2.75$\times$} \\
+\texttt{in-2004} & $10^7$ & 90.90\,ms (110.0M/s) & \textbf{19.17\,ms (521.5M/s)} & \textbf{4.74$\times$} & 56.90\,ms (175.7M/s) & \textbf{15.96\,ms (626.5M/s)} & \textbf{3.57$\times$} \\
+\midrule
+\texttt{soc-LiveJournal1} & $1$ & 0.53\,ms (1.9K/s) & \textbf{0.28\,ms (3.6K/s)} & \textbf{1.94$\times$} & 0.39\,ms (2.5K/s) & \textbf{0.25\,ms (4.0K/s)} & \textbf{1.57$\times$} \\
+\texttt{soc-LiveJournal1} & $10^4$ & 1.11\,ms (9.0M/s) & \textbf{0.60\,ms (16.7M/s)} & \textbf{1.86$\times$} & 0.99\,ms (10.1M/s) & \textbf{0.75\,ms (13.3M/s)} & \textbf{1.32$\times$} \\
+\texttt{soc-LiveJournal1} & $10^6$ & 33.92\,ms (29.5M/s) & \textbf{4.52\,ms (221.3M/s)} & \textbf{7.51$\times$} & 10.99\,ms (91.0M/s) & \textbf{4.48\,ms (223.1M/s)} & \textbf{2.45$\times$} \\
+\texttt{soc-LiveJournal1} & $10^7$ & 186.21\,ms (53.7M/s) & \textbf{25.41\,ms (393.5M/s)} & \textbf{7.33$\times$} & 52.04\,ms (192.1M/s) & \textbf{20.89\,ms (478.7M/s)} & \textbf{2.49$\times$} \\
+\midrule
+\texttt{cage15} & $1$ & 0.46\,ms (2.2K/s) & \textbf{0.19\,ms (5.2K/s)} & \textbf{2.40$\times$} & 0.43\,ms (2.4K/s) & \textbf{0.23\,ms (4.4K/s)} & \textbf{1.85$\times$} \\
+\texttt{cage15} & $10^4$ & 0.96\,ms (10.4M/s) & \textbf{0.60\,ms (16.8M/s)} & \textbf{1.61$\times$} & 0.84\,ms (11.9M/s) & \textbf{0.60\,ms (16.7M/s)} & \textbf{1.40$\times$} \\
+\texttt{cage15} & $10^6$ & 11.10\,ms (90.1M/s) & \textbf{3.64\,ms (274.9M/s)} & \textbf{3.05$\times$} & 7.17\,ms (139.5M/s) & \textbf{3.07\,ms (326.0M/s)} & \textbf{2.34$\times$} \\
+\texttt{cage15} & $10^7$ & 75.65\,ms (132.2M/s) & \textbf{24.65\,ms (405.7M/s)} & \textbf{3.07$\times$} & 66.79\,ms (149.7M/s) & \textbf{22.68\,ms (440.9M/s)} & \textbf{2.94$\times$} \\
+\midrule
+\texttt{kron\_g500-logn21} & $1$ & 0.48\,ms (2.1K/s) & \textbf{0.28\,ms (3.6K/s)} & \textbf{1.72$\times$} & 0.39\,ms (2.6K/s) & \textbf{0.28\,ms (3.5K/s)} & \textbf{1.35$\times$} \\
+\texttt{kron\_g500-logn21} & $10^4$ & 1.18\,ms (8.5M/s) & \textbf{0.69\,ms (14.5M/s)} & \textbf{1.71$\times$} & 3.94\,ms (2.5M/s) & \textbf{1.94\,ms (5.2M/s)} & \textbf{2.03$\times$} \\
+\texttt{kron\_g500-logn21} & $10^6$ & 35.13\,ms (28.5M/s) & \textbf{6.90\,ms (145.0M/s)} & \textbf{5.09$\times$} & 21.03\,ms (47.5M/s) & \textbf{9.87\,ms (101.3M/s)} & \textbf{2.13$\times$} \\
+\texttt{kron\_g500-logn21} & $10^7$ & 114.09\,ms (87.6M/s) & \textbf{29.09\,ms (343.8M/s)} & \textbf{3.92$\times$} & 38.47\,ms (259.9M/s) & \textbf{21.66\,ms (461.7M/s)} & \textbf{1.78$\times$} \\
+\midrule
+\multicolumn{8}{@{}p{0.97\textwidth}@{}}{%
+  \textit{Insert \texttt{--no-dedup} ($B=10^6$, Base $\to$ Opt):}
+  \texttt{dblp-2010} 51.1$\to$\textbf{652.6M/s} (\textbf{12.77$\times$});
+  \texttt{in-2004} 44.0$\to$\textbf{322.4M/s} (\textbf{7.33$\times$});
+  \texttt{soc-LiveJournal1} 31.6$\to$\textbf{267.8M/s} (\textbf{8.49$\times$});
+  \texttt{cage15} 135.0$\to$\textbf{342.1M/s} (\textbf{2.53$\times$});
+  \texttt{kron\_g500-logn21} 38.2$\to$\textbf{158.4M/s} (\textbf{4.14$\times$}).
+} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table*}[t]
+\centering
+\caption{Unchanged algorithm benchmarks: Dynamic Triangle Counting ($B = 10^5$), Dynamic Maximal K-Truss ($k_{\max}=50$), and Static Traversal Parity (BFS MTEPS \& ratio vs.\ CSR, SpMV ratio vs.\ CSR). Identical K-Truss pruned edge counts confirm structural exactness.}
+\label{tab:analytics_parity}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}l ccc ccc cc@{}}
+\toprule
+\multirow{2}{*}{\textbf{Graph}} & \multicolumn{3}{c}{\textbf{Dynamic Triangle Counting ($B=10^5$)}} & \multicolumn{3}{c}{\textbf{Dynamic Maximal K-Truss ($k_{\max}=50$)}} & \multicolumn{2}{c}{\textbf{Traversal Parity (Opt vs.\ CSR)}} \\
+\cmidrule(lr){2-4} \cmidrule(lr){5-7} \cmidrule(lr){8-9}
+ & \textbf{Base $\to$ Opt (ms)} & \textbf{Speedup} & \textbf{$\Delta$Tri (B$\to$O)} & \textbf{Steps (Deleted)} & \textbf{Base $\to$ Opt (ms)} & \textbf{Spd. (Peak)} & \textbf{BFS (MTEPS)} & \textbf{SpMV} \\
+\midrule
+\texttt{dblp-2010}        & 7.90 $\to$ \textbf{1.37} & \textbf{5.78$\times$} & 17 $\to$ \textbf{19}         & 133 (1.60M)  & 175.2 $\to$ \textbf{113.8}     & \textbf{1.54$\times$} (187M/s) & 0.98$\times$ (760)    & 0.90$\times$ \\
+\texttt{in-2004}          & 7.06 $\to$ \textbf{3.01} & \textbf{2.35$\times$} & 1,900 $\to$ \textbf{1,904}   & 1109 (20.23M)& 20,826 $\to$ 22,653            & 0.92$\times$ (40M/s)           & 0.98$\times$ (2,103)  & 0.85$\times$ \\
+\texttt{soc-LiveJournal1} & 10.54 $\to$ \textbf{1.99}& \textbf{5.29$\times$} & 88 $\to$ 88                  & 1581 (80.76M)& 41,022 $\to$ \textbf{40,545}   & \textbf{1.01$\times$} (61M/s)  & 0.94$\times$ (4,757)  & 0.81$\times$ \\
+\texttt{cage15}           & 3.26 $\to$ \textbf{1.89} & \textbf{1.72$\times$} & 4 $\to$ 4                    & 12 (94.04M)  & 854.1 $\to$ \textbf{361.8}     & \textbf{2.36$\times$} (561M/s) & 0.96$\times$ (5,379)  & 0.81$\times$ \\
+\texttt{kron\_g500-logn21}& 8.39 $\to$ \textbf{3.68} & \textbf{2.28$\times$} & 28,802 $\to$ 28,802          & \multicolumn{3}{c}{\textit{Skipped identically (unmodified recount TDR risk)}} & 0.99$\times$ (11,418) & 0.99$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\FloatBarrier
+
+% ==============================================================================
+% 6. LIMITATIONS AND FUTURE SCOPE (Minimum 200 words)
+% ==============================================================================
+\section{Limitations and Future Scope}
+\label{sec:limitations}
+
+While our optimized Hornet data structure achieves substantial speedups across initialization, batch updates, and dynamic analytics, five practical limitations remain that define clear avenues for future work.
+
+First, \textbf{fixed slab granularity} creates an inherent space-efficiency trade-off across graph scales.
+At the default slab capacity ($\text{BA\_EXP} = 23$, $8.39\text{M}$ edges/slab), large graphs achieve high slab utilization (73.4\%--83.3\% on \texttt{kron\_g500-logn21} and \texttt{cage15}), whereas small graphs like \texttt{dblp-2010} exhibit only 2.8\% \texttt{BlockArray} utilization (Figure~\ref{fig:mem_trv}a).
+Conversely, tiny slabs ($\text{BA\_EXP} = 16$) achieve 92.8\%--99.9\% utilization but spawn up to 3,742 slabs on \texttt{kron\_g500-logn21}.
+Adaptive per-bin slab sizing that scales capacity automatically from the initial degree histogram would optimize both VRAM efficiency and slab-lookup depth.
+
+Second, \textbf{massive batch slab overflow} at $B = 10^7$ can exceed pre-allocated free blocks in a size bin, invoking a single host-side fallback to allocate new slabs via \texttt{cudaMallocAsync} and refresh device metadata (0.48--1.36\,ms host allocation plus 1.50--2.21\,ms H2D upload).
+Pre-reserving a contiguous device slab arena or employing CUDA virtual memory management (\texttt{cuMemCreate}/\texttt{cuMemMap}) would keep even multi-ten-million-edge expansions completely host-free.
+
+Third, \textbf{frequent small-step peeling workloads} expose a trade-off in maintaining strictly sorted blocks: on \texttt{in-2004} Maximal K-Truss, executing 1,109 small peeling steps slightly increased total runtime from 20.83\,s to 22.65\,s ($0.92\times$) because binary-search marking and order-preserving compaction costs slightly outweighed savings when very few edges were removed per step.
+Pairing our data structure with incremental triangle-support maintenance (rather than full recounting) would also unlock \texttt{kron\_g500-logn21} K-Truss within 8\,GB VRAM.
+
+Fourth, \textbf{initialization still executes host-side staging} before H2D bulk transfer.
+Moving CSR degree counting, prefix calculation, and edge scattering completely onto GPU kernels could eliminate host memory traffic during cold start.
+
+Finally, our evaluation models \textbf{unweighted edge topology on a single 8\,GB GPU}.
+Extending our GPU-resident allocator and sorted merge kernels to support structure-of-arrays (SoA) per-edge attributes (weights, timestamps) and multi-GPU NVLink/MPI graph partitioning represents a natural direction for scaling beyond single-GPU memory limits.
+
+% ==============================================================================
+% 7. OBSERVATIONS FROM THE STUDY (100 - 200 words)
+% ==============================================================================
+\section{Observations from the Study}
+\label{sec:observations}
+
+Our study design directly addresses its core research questions by enforcing strict compile-time isolation between internal data structures and unchanged graph algorithms across five topologically diverse graphs, pairing wall-clock trial medians with Nsight Systems hardware telemetry and Amdahl's Law serial-fraction bounds.
+This methodology conclusively demonstrates that host-serial CPU memory management and PCIe metadata ping-pong---not GPU arithmetic or memory bandwidth---governed baseline Hornet update latency, and proves that pure data-structure re-engineering yields up to $10.67\times$ faster one-million-edge insertions, $17.16\times$ faster initialization, and up to $5.78\times$ faster unmodified Dynamic Triangle Counting while preserving static CSR traversal parity.
+Moreover, maintaining sorted adjacency blocks revealed an unexpected synergy: it simultaneously accelerated high-skew graph lookups and eliminated subtle missed-triangle inaccuracies caused by unsorted baseline tails.
+Nevertheless, important aspects of the original problem remain open: optimal dynamic slab sizing across streaming workloads whose degree distributions drift over time, fully host-free slab expansion under multi-ten-million-edge bursts, weighted property-graph memory layouts, and multi-GPU strong scaling beyond single-device VRAM capacities warrant dedicated future investigation.
+
+% ==============================================================================
+% REFERENCES
+% ==============================================================================
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}

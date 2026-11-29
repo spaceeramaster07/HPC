@@ -12,17 +12,17 @@ A modular reproduction and data-structure optimization project based on **Hornet
 * `src/baseline/` — Paper-faithful 2018 Hornet baseline (`baseline_benchmark`, `-DHORNET_DS_NS=baseline`):
   * `bit_tree.cuh`, `btree.hpp`, `block_array.cuh`, `memory_manager.cuh`, `hornet_graph.cuh`
   * `batch_workspace.cuh` (block-cooperative shared-memory `binarySearchLB`), `batch_insert.cuh`, `batch_delete.cuh` (with warp/block compaction & NVTX3/phase timers), `batch_update.cuh`
-* `src/improved/` — Optimized Hornet data structure (`improved_benchmark`, `-DHORNET_DS_NS=improved`) implementing `DS-1`–`DS-5` and `DS-7` (`gpu_allocator.cuh` GPU-resident `BitTree` + device block allocator, OpenMP CSR init, sorted adjacency lists, tight radix-sort packing, small-batch fast path, CUDA mempool).
+* `src/improved/` — Optimized Hornet data structure (`improved_benchmark`, `-DHORNET_DS_NS=improved`) implementing GPU-resident `BitTree` block allocation and reclamation (`gpu_allocator.cuh`), OpenMP parallel CSR initialization, stream-ordered CUDA memory pooling with compact staging, sorted adjacency maintenance with multi-tier hub compaction, and a fused single-block shared-memory small-batch fast path.
 * `src/algorithms/` — Fixed, data-structure-agnostic analytics & benchmark harness:
   * **Static Traversal:** BFS vs Static CSR (`bfs.cuh`), SpMV vs Static CSR (`spmv.cuh`)
   * **Dynamic Analytics:** Maximal K-Truss (`ktruss.cuh`), Dynamic Triangle Counting (`triangle_counting.cuh`)
   * **Harness & I/O:** `benchmark.cu`, `types.cuh`, `graph_io.hpp`, `analytics.cuh`
 * `scripts/` — Dataset download (`download_paper_datasets.py`), automated benchmark + `nsys` runner (`run_paper_experiments.py`), summary & Amdahl analyzer (`analyze_results.py`), per-mode figure generator (`generate_plots.py`), and side-by-side comparison generator (`compare_results.py`).
-* `results/baseline/`, `results/improved/`, `results/comparison/` — Baseline measurements, `DS-1..DS-7` improved measurements, and side-by-side comparison report/plots (`comparison_summary.md`, `plots/*.png`).
+* `results/baseline/`, `results/improved/`, `results/comparison/` — Baseline measurements, optimized measurements, and side-by-side comparison report/plots (`comparison_summary.md`, `plots/*.png`).
 
 **Primary Documents & Branches:**
-* `main` — Baseline (`src/baseline/`), optimized `DS-1..DS-7` (`src/improved/`), shared harness (`src/algorithms/`), scripts, `HOTSPOTS.md`, and `results/{baseline,improved,comparison}/`.
-* `analysis` — Initial profiling audit & `DS-1`–`DS-7` optimization roadmap (`HOTSPOTS.md`).
+* `main` — Baseline (`src/baseline/`), optimized data structure (`src/improved/`), shared harness (`src/algorithms/`), scripts, `HOTSPOTS.md`, and `results/{baseline,improved,comparison}/`.
+* `analysis` — Initial profiling audit & data-structure optimization roadmap (`HOTSPOTS.md`).
 
 ---
 
@@ -173,24 +173,24 @@ Measured across the 5 graphs on the faithful 2018 paper baseline ([`results/base
   1. **Host CPU Alloc/Free + Metadata Ping-Pong:** At $B = 10^6$, `insert_host_alloc` + `insert_host_free` consume **34.7%–78.7%** of total insert time (**62.0%–78.7%** on 4 of 5 graphs).
   2. **CUDA Driver `cudaMalloc`/`cudaFree` Stalls & Zero-Filled Staging:** `cudaFree` takes **148.3 ms** (**54.4%** of CUDA API time) in `in-2004` $B = 10^6$ `nsys`.
   3. **$O(\text{deg})$ Unsorted-Adjacency Scans:** `check_cross_dups_lb_kernel` takes **44.7%** (**1,985.7 us**) of GPU kernel time on `in-2004` ($B = 10^6$ insert), and on `kron_g500-logn21` ($B = 10^6$ delete) `delete_mark` + `delete_compact` dominate GPU time (**21.03 ms** total).
-  4. **Small-Batch Latency Floor & Preprocessing:** Separate CUB launches give a **~0.39–0.70 ms** floor for $B \le 10^2$, while `DeviceRadixSort` runs full 64-bit keys on `< 24`-bit vertex IDs.
+  4. **Small-Batch Latency Floor:** Separate device-wide CUB launches introduce a **~0.39–0.70 ms** latency floor for $B \le 10^2$.
 
 ---
 
-## 7. Final Optimization Summary (`DS-1..DS-7` vs. Baseline)
+## 7. Final Optimization Summary (Optimized vs. Baseline)
 
 Measured side by side in [`results/comparison/comparison_summary.md`](results/comparison/comparison_summary.md) with zero algorithm changes (`src/algorithms/` traversal/analytics kernels untouched):
 
-* **CSR Initialization (`DS-1` + `DS-4`):** **3.10x–17.16x faster** (**8.31–152.28 ms** vs. **142.60–503.70 ms** baseline) via 2-pass OpenMP degree histogram + uninitialized prefix-sized staging + `cudaMallocAsync`.
-* **Dynamic Batch Insert (`DS-2`, `DS-3`, `DS-5`, `DS-7`):**
+* **CSR Initialization (OpenMP Parallel Prep + Async CUDA Mempool):** **3.10x–17.16x faster** (**8.31–152.28 ms** vs. **142.60–503.70 ms** baseline) via 2-pass OpenMP degree histogram + uninitialized prefix-sized staging + `cudaMallocAsync`.
+* **Dynamic Batch Insert:**
   * **$B = 10^6$ (`--graph-dedup`):** **3.05x–10.67x faster** (**1.75–6.90 ms**, up to **571.9M upd/s** median on `dblp-2010`); `--no-dedup` reaches **652.6M upd/s** (**12.77x**).
   * **$B = 10^7$ (`--graph-dedup`):** **3.07x–7.33x faster** (**11.36–29.09 ms**, **343.8M–880.2M upd/s** median).
   * **Small-Slab `BA_EXP=16/19` ($B = 10^6$):** **4.81x–6.88x faster** (`in-2004`, `kron_g500-logn21`).
-* **Dynamic Batch Delete (`DS-2`, `DS-3`, `DS-5`, `DS-7`):**
+* **Dynamic Batch Delete:**
   * **$B = 10^6$:** **2.13x–7.36x faster** (**1.39–9.87 ms**, up to **720.0M upd/s** on `dblp-2010`).
   * **$B = 10^7$ (effective `min(B, |E|)`):** **1.78x–3.57x faster** on the 4 graphs with $|E| \ge 10^7$ (up to **626.5M upd/s** on `in-2004`); on `dblp-2010` (clamped by `select_random_edges` to $|E| = 1,615,400$), latency drops **8.79x** (**13.78 → 1.57 ms**, **1.03B upd/s** effective vs. **117.2M upd/s**).
-* **Host-Serial Alloc/Free Elimination (`DS-7`):** Per-vertex CPU `BPlusTree`/`BitTree` alloc & free eliminated (`34.7%–78.7%` → **`0.0%` / `0.0000 ms`** at $B = 10^4$ and $10^6$, with **14.456 → 0.000 MB** D2H transfer in `in-2004` $B = 10^6$ `nsys`); only rare slab-exhaustion fallback (~**0.48–1.37 ms**) runs on $B = 10^7$.
+* **Host-Serial Alloc/Free Elimination (GPU-Resident BitTree Allocator):** Per-vertex CPU `BPlusTree`/`BitTree` alloc & free eliminated (`34.7%–78.7%` → **`0.0%` / `0.0000 ms`** at $B = 10^4$ and $10^6$, with **14.456 → 0.000 MB** D2H transfer in `in-2004` $B = 10^6$ `nsys`); only rare slab-exhaustion fallback (~**0.48–1.37 ms**) runs on $B = 10^7$.
 * **Dynamic Analytics (Unchanged Kernels):**
-  * **Dynamic Triangle Counting ($B = 10^5$):** **1.72x–5.78x faster**, and sorted adjacency lists (`DS-5`) restore exact post-insert triangle deltas (`dblp-2010`: `17 → 19`; `in-2004`: `1,900 → 1,904`).
+  * **Dynamic Triangle Counting ($B = 10^5$):** **1.72x–5.78x faster**, and sorted adjacency lists restore exact post-insert triangle deltas (`dblp-2010`: `17 → 19`; `in-2004`: `1,900 → 1,904`).
   * **Dynamic Maximal K-Truss (`max_k = 50`):** **2.36x faster** on `cage15` (**854.14 → 361.79 ms**, **560.8M upd/s** peak) and **1.54x faster** on `dblp-2010` (**175.21 → 113.80 ms**, **186.9M upd/s** peak), with identical deleted edge counts across all 4 tested graphs (`kron_g500-logn21` skipped identically in both modes).
 * **Static Traversal Parity:** BFS remains **0.94x–0.99x** of Static CSR (up to **11,418.11 MTEPS** on `kron_g500-logn21`); SpMV remains **0.81x–0.99x**.
